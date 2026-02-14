@@ -771,3 +771,144 @@ def register_entity_tools(mcp: Any, client: Any, **kwargs: Any) -> None:
             return exception_to_structured_error(
                 e, context={"entity_id": entity_id if isinstance(entity_id, str) else entity_ids}
             )
+
+    @mcp.tool(
+        annotations={
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "tags": ["entity"],
+            "title": "Delete Entity",
+        }
+    )
+    @log_tool_usage
+    async def ha_delete_entity(
+        entity_id: Annotated[
+            str | list[str],
+            Field(
+                description=(
+                    "Entity ID (or list of entity IDs) to delete from the entity registry. "
+                    "This removes the entity registry entry; integrations may recreate it if the underlying device still exists."
+                )
+            ),
+        ],
+        confirm: Annotated[
+            bool | str | None,
+            Field(
+                description="Safety switch. Must be true to actually delete.",
+                default=None,
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Delete one or more entities from the Home Assistant entity registry.
+
+        This is a DESTRUCTIVE operation.
+
+        Notes:
+        - This calls the Home Assistant WebSocket command `config/entity_registry/remove`.
+        - If the entity is still provided by an active integration/device, it may reappear.
+        - For many use-cases, disabling or hiding the entity is safer: see ha_set_entity(enabled=false) or ha_set_entity(hidden=true).
+
+        Examples:
+        - Delete one: ha_delete_entity("sensor.old_thing", confirm=true)
+        - Delete many: ha_delete_entity(["sensor.a", "sensor.b"], confirm=true)
+        """
+        try:
+            should_confirm = coerce_bool_param(confirm, "confirm", default=False)
+            if not should_confirm:
+                return {
+                    "success": False,
+                    "error": "Refusing to delete entities without confirm=true",
+                    "suggestions": [
+                        "Call again with confirm=true to proceed",
+                        "If you only want to hide/disable, use ha_set_entity(hidden=true) or ha_set_entity(enabled=false)",
+                    ],
+                }
+
+            entity_ids: list[str]
+            if isinstance(entity_id, str):
+                entity_ids = [entity_id]
+            elif isinstance(entity_id, list):
+                if not entity_id:
+                    return {
+                        "success": False,
+                        "error": "entity_id list cannot be empty",
+                    }
+                if not all(isinstance(e, str) for e in entity_id):
+                    return {
+                        "success": False,
+                        "error": "All entity_id values must be strings",
+                    }
+                entity_ids = entity_id
+            else:
+                return {
+                    "success": False,
+                    "error": f"entity_id must be string or list of strings, got {type(entity_id).__name__}",
+                }
+
+            async def _delete_one(eid: str) -> dict[str, Any]:
+                msg: dict[str, Any] = {
+                    "type": "config/entity_registry/remove",
+                    "entity_id": eid,
+                }
+                result = await client.send_websocket_message(msg)
+
+                if not result.get("success"):
+                    error = result.get("error", {})
+                    error_msg = (
+                        error.get("message", str(error))
+                        if isinstance(error, dict)
+                        else str(error)
+                    )
+                    return {
+                        "success": False,
+                        "entity_id": eid,
+                        "error": error_msg,
+                    }
+
+                # HA typically returns removed entity_id / entity_entry depending on version
+                payload = result.get("result")
+                return {
+                    "success": True,
+                    "entity_id": eid,
+                    "result": payload,
+                }
+
+            logger.warning(f"Deleting {len(entity_ids)} entity(ies) from registry")
+            results = await asyncio.gather(
+                *[_delete_one(eid) for eid in entity_ids],
+                return_exceptions=True,
+            )
+
+            succeeded: list[dict[str, Any]] = []
+            failed: list[dict[str, Any]] = []
+
+            for eid, r in zip(entity_ids, results, strict=True):
+                if isinstance(r, BaseException):
+                    failed.append({"entity_id": eid, "error": str(r)})
+                elif r.get("success"):
+                    succeeded.append({"entity_id": eid, "result": r.get("result")})
+                else:
+                    failed.append({"entity_id": eid, "error": r.get("error", "Unknown error")})
+
+            response: dict[str, Any] = {
+                "success": len(failed) == 0,
+                "total": len(entity_ids),
+                "succeeded_count": len(succeeded),
+                "failed_count": len(failed),
+                "succeeded": succeeded,
+            }
+            if failed:
+                response["failed"] = failed
+                response["partial"] = len(succeeded) > 0
+                response["suggestions"] = [
+                    "Verify entity IDs with ha_search_entities()",
+                    "If this entity is managed by an active integration, consider disabling it instead of deleting",
+                ]
+
+            return response
+
+        except Exception as e:
+            logger.error(f"Error deleting entity: {e}")
+            return exception_to_structured_error(
+                e, context={"entity_id": entity_id}
+            )
