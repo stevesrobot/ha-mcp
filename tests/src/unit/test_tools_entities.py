@@ -1065,3 +1065,74 @@ class TestHaSetEntityBulkOperations:
 
         assert result["success"] is True
         assert result["succeeded_count"] == 2
+
+
+class TestHaDeleteEntity:
+    """Test ha_delete_entity tool."""
+
+    @pytest.fixture
+    def mock_mcp(self):
+        """Create a mock MCP server."""
+        mcp = MagicMock()
+        self.registered_tools = {}
+
+        def tool_decorator(*args, **kwargs):
+            def wrapper(func):
+                self.registered_tools[func.__name__] = func
+                return func
+            return wrapper
+
+        mcp.tool = tool_decorator
+        return mcp
+
+    @pytest.fixture
+    def mock_client(self):
+        """Create a mock Home Assistant client."""
+        client = MagicMock()
+        client.send_websocket_message = AsyncMock()
+        return client
+
+    @pytest.fixture
+    def delete_entity_tool(self, mock_mcp, mock_client):
+        """Register tools and return the ha_delete_entity function."""
+        register_entity_tools(mock_mcp, mock_client)
+        return self.registered_tools["ha_delete_entity"]
+
+    @pytest.mark.asyncio
+    async def test_delete_single_entity_sends_remove(self, mock_mcp, mock_client):
+        """Deleting a single entity should call config/entity_registry/remove."""
+        mock_client.send_websocket_message = AsyncMock(return_value={"success": True, "result": {}})
+        register_entity_tools(mock_mcp, mock_client)
+        tool = self.registered_tools["ha_delete_entity"]
+
+        result = await tool(entity_id="sensor.test")
+
+        assert result["success"] is True
+        call_args = mock_client.send_websocket_message.call_args[0][0]
+        assert call_args["type"] == "config/entity_registry/remove"
+        assert call_args["entity_id"] == "sensor.test"
+
+    @pytest.mark.asyncio
+    async def test_delete_missing_ignored_by_default(self, delete_entity_tool, mock_client):
+        """Missing entity should be ignored by default (idempotent)."""
+        mock_client.send_websocket_message = AsyncMock(
+            return_value={"success": False, "error": {"message": "Entity not found"}}
+        )
+
+        result = await delete_entity_tool(entity_id="sensor.missing")
+
+        assert result["success"] is True
+        assert result["succeeded_count"] == 1
+        assert result["succeeded"][0].get("ignored") is True
+
+    @pytest.mark.asyncio
+    async def test_delete_missing_not_ignored_when_flag_false(self, delete_entity_tool, mock_client):
+        """Missing entity should fail when ignore_missing is False."""
+        mock_client.send_websocket_message = AsyncMock(
+            return_value={"success": False, "error": {"message": "Entity not found"}}
+        )
+
+        result = await delete_entity_tool(entity_id="sensor.missing", ignore_missing=False)
+
+        assert result["success"] is False
+        assert result["failed_count"] == 1

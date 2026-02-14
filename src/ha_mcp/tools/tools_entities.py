@@ -771,3 +771,108 @@ def register_entity_tools(mcp: Any, client: Any, **kwargs: Any) -> None:
             return exception_to_structured_error(
                 e, context={"entity_id": entity_id if isinstance(entity_id, str) else entity_ids}
             )
+
+    @mcp.tool(
+        annotations={
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "tags": ["entity"],
+            "title": "Delete Entity",
+        }
+    )
+    @log_tool_usage
+    async def ha_delete_entity(
+        entity_id: Annotated[
+            str | list[str],
+            Field(
+                description=(
+                    "Entity ID or list of entity IDs to delete from the entity registry. "
+                    "Example: 'sensor.temperature' or ['light.a', 'light.b']"
+                )
+            ),
+        ],
+        ignore_missing: Annotated[
+            bool,
+            Field(
+                description=(
+                    "If true (default), treat 'not found' errors as success. "
+                    "This makes the operation idempotent."
+                ),
+                default=True,
+            ),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Delete one or more entities from the Home Assistant entity registry.
+
+        This calls the Home Assistant WebSocket API:
+        - config/entity_registry/remove
+
+        IMPORTANT LIMITATION:
+        - This removes the entity *registry entry* (customizations + registry metadata).
+        - It does NOT necessarily remove the underlying entity produced by an integration.
+          Many entities will reappear after restart/reload unless the source integration is changed.
+
+        Use ha_search_entities() or ha_get_entity() to confirm entity_ids.
+        """
+        try:
+            if isinstance(entity_id, str):
+                entity_ids = [entity_id]
+            elif isinstance(entity_id, list):
+                if not entity_id:
+                    return {"success": False, "error": "entity_id list cannot be empty"}
+                if not all(isinstance(e, str) for e in entity_id):
+                    return {"success": False, "error": "All entity_id values must be strings"}
+                entity_ids = entity_id
+            else:
+                return {
+                    "success": False,
+                    "error": f"entity_id must be string or list of strings, got {type(entity_id).__name__}",
+                }
+
+            async def _remove_one(eid: str) -> dict[str, Any]:
+                msg: dict[str, Any] = {"type": "config/entity_registry/remove", "entity_id": eid}
+                result = await client.send_websocket_message(msg)
+
+                if result.get("success"):
+                    return {"success": True, "entity_id": eid}
+
+                error = result.get("error", {})
+                error_msg = (
+                    error.get("message", str(error)) if isinstance(error, dict) else str(error)
+                )
+                if ignore_missing and "not found" in error_msg.lower():
+                    return {"success": True, "entity_id": eid, "ignored": True, "warning": error_msg}
+
+                return {"success": False, "entity_id": eid, "error": error_msg}
+
+            results = await asyncio.gather(*[_remove_one(eid) for eid in entity_ids], return_exceptions=True)
+
+            succeeded: list[dict[str, Any]] = []
+            failed: list[dict[str, Any]] = []
+
+            for eid, r in zip(entity_ids, results, strict=True):
+                if isinstance(r, BaseException):
+                    failed.append({"entity_id": eid, "error": str(r)})
+                elif r.get("success"):
+                    succeeded.append(r)
+                else:
+                    failed.append(r)
+
+            response: dict[str, Any] = {
+                "success": len(failed) == 0,
+                "total": len(entity_ids),
+                "succeeded_count": len(succeeded),
+                "failed_count": len(failed),
+                "succeeded": succeeded,
+            }
+            if failed:
+                response["failed"] = failed
+                response["partial"] = len(succeeded) > 0
+
+            return response
+
+        except Exception as e:
+            logger.error(f"Error deleting entity: {e}")
+            return exception_to_structured_error(
+                e, context={"entity_id": entity_id if isinstance(entity_id, str) else entity_ids}
+            )
